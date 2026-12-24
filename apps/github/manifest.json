@@ -1,0 +1,16 @@
+{
+    "name": "SiDD-Claude-API",
+    "description": "Leads engineers in a spec-driven development session with engineers using GitHub SpecKit",
+    "url": "https://github.com/ServerlessOpsIO/agent-sidd-claude-api",
+    "public": false,
+    "hook_attributes": {
+        "url": "https://github.com/ServerlessOpsIO/agent-sidd-claude-api",
+        "active": false
+    },
+    "default_events": [],
+    "default_permissions": {
+        "contents": "write",
+        "pull_requests": "write",
+        "metadata": "read"
+    }
+}

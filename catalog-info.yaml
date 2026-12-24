@@ -1,0 +1,14 @@
+---
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: agent-sidd-claude-api
+  description: Lead's spec-driven development sessions with engineers using GitHub SpecKit
+  annotations:
+    github.com/project-slug: ServerlessOpsIO/agent-sidd-claude-api
+    backstage.io/techdocs-ref: dir:.
+spec:
+  type: ai-agent
+  lifecycle: production
+  owner: group:00gjdgxs1ur6lsu
+  system: system:engineering-agents
