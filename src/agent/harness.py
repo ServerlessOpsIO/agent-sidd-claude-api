@@ -16,7 +16,7 @@ Nothing here logs what a tool was given or what it answered.
 import asyncio
 import logging
 
-from claude_agent_sdk import SdkMcpTool, create_sdk_mcp_server
+from claude_agent_sdk import SdkMcpTool, ToolAnnotations, create_sdk_mcp_server
 
 from common.session import tools as session_tools
 from common.session.tools import SOMETHING_WENT_WRONG
@@ -31,6 +31,16 @@ NOT_ON_OFFER = (
     "That tool is not on offer at this point of the session. Use the tools of the "
     "current stage, as the session record gives it."
 )
+# The SDK's program puts a tool's answer in a file, and shows the model only its
+# beginning, when it is longer than about 50,000 characters. The model has no tool
+# that opens such a file, so each tool says it may answer with this much. A list of
+# a large repository's files is the longest there is.
+MAX_ANSWER_CHARS = 200_000
+# It does the same with what a hook adds to the conversation, from 10,000
+# characters. What is longer is given in pieces, each by a hook of its own.
+PIECE_CHARS = 9_000
+PIECES = 12
+CUT = "\n\n[The rest did not fit and was left out. Say so if you need it.]"
 # No file of this machine is put into the conversation. Without this, the SDK's
 # program reads a file, or lists a folder, that a message names after an @, and a
 # person's message may name anything: a repository's working copy, or the
@@ -54,7 +64,8 @@ def sdk_tool(tool, one_at_a_time):
                 logger.error("Tool %s failed: %s", tool.name, type(error).__name__)
                 return {"content": [{"type": "text", "text": SOMETHING_WENT_WRONG}], "is_error": True}
         return {"content": [{"type": "text", "text": answer}]}
-    return SdkMcpTool(tool.name, tool.description, tool.schema, handler)
+    return SdkMcpTool(tool.name, tool.description, tool.schema, handler,
+                      ToolAnnotations(maxResultSizeChars=MAX_ANSWER_CHARS))
 
 
 def servers(turn, tools):
@@ -104,3 +115,61 @@ def allowed(turn, called, tools, record, always=()):
             name = called[len(prefix):]
             return name in on_offer and name in turn.entry_tools(record.schema)
     return False
+
+
+def pieces(text):
+    """Return a text in pieces no longer than PIECE_CHARS, cut between lines where it can be.
+
+    There are never more than PIECES. What does not fit in them is left out, and
+    the last piece says so.
+    """
+    found = []
+    while text:
+        if len(text) <= PIECE_CHARS:
+            found.append(text)
+            break
+        end = text.rfind("\n", 1, PIECE_CHARS) + 1 or PIECE_CHARS
+        found.append(text[:end])
+        text = text[end:]
+    if len(found) > PIECES:
+        found = found[:PIECES]
+        found[-1] = found[-1][:PIECE_CHARS - len(CUT)] + CUT
+    return found
+
+
+def telling_hooks(event, telling):
+    """Return hooks that together put before the model what telling returns, however long.
+
+    telling is asked once for each event, and returns a text or "". The hooks of
+    one event run at the same time and the model is given their pieces in the
+    order they answer, so each waits for the one before it.
+    """
+    under_way = {}
+
+    def hook_for(number):
+        async def hook(hook_input, tool_use_id, context):
+            # Events of several tool calls may overlap. A call's identifier tells them apart.
+            held = under_way.get(tool_use_id)
+            if held is None:
+                held = under_way[tool_use_id] = {
+                    "text": asyncio.ensure_future(telling()),
+                    "answered": [asyncio.Event() for _ in range(PIECES)], "left": PIECES,
+                }
+            try:
+                found = pieces(await held["text"])
+                if number:
+                    await held["answered"][number - 1].wait()
+                if number >= len(found):
+                    return {}
+                text = found[number]
+                if len(found) > 1:
+                    text = f"[Part {number + 1} of {len(found)}]\n{text}"
+                return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+            finally:
+                held["answered"][number].set()
+                held["left"] -= 1
+                if not held["left"] and under_way.get(tool_use_id) is held:
+                    del under_way[tool_use_id]
+        return hook
+
+    return [hook_for(number) for number in range(PIECES)]

@@ -104,9 +104,12 @@ OWN_TOOLS = {}
 #   offered(record)  the names of those to offer for the record as it stands
 #   log()            fields for the request's log record: no text people wrote
 #   tool_calls       optionally, how many tool calls it counted itself
+#   stage_section(record)  optionally, a section of what the model is told for the
+#                    current stage
 #
-# It may also add to turn.after_finish (see common/session/tools.py).
-OPTIONAL_PARTS = ("repositories", "publishing")
+# It may also add to turn.after_finish, turn.before_stage and turn.before_skip
+# (see common/session/tools.py).
+OPTIONAL_PARTS = ("repositories", "publishing", "workspace")
 
 
 def _optional_parts():
@@ -121,6 +124,18 @@ def _optional_parts():
 
 
 EXTENSIONS = _optional_parts()
+
+# What the caller sends in place of a person's message when a step that ran in
+# the background has ended (see docs/handbook/04-architecture.md).
+STEP_FINISHED = "step_finished"
+STEP_FINISHED_TEXT = (
+    "The step that was running has ended. Report it to the user now, as the session record "
+    "describes it. If the record shows no step that has ended, its report was lost with the "
+    "working copy: read where the feature stands, and say what is on the branch."
+)
+# Where a step's end is announced, so that the caller can ask for the report and
+# post it. Absent where there is no caller that could, such as a branch's stack.
+STEP_QUEUE_URL = os.environ.get("STEP_QUEUE_URL")
 
 UNKNOWN_SPEAKER = "Someone"
 NAME_CHARS = 80
@@ -208,6 +223,82 @@ def _sdk_wrote(line):
     logger.debug("sdk: %s", line)
 
 
+def model_settings():
+    """Return the SDK's options for reaching the model, the same for a reply and for a step."""
+    settings = {
+        "model": MODEL_ID,
+        # A call to a tool that was not allowed is refused, not asked about.
+        "permission_mode": "dontAsk",
+        "disallowed_tools": list(harness.NO_LOCAL_FILES),
+        # No settings file on the machine is read: what is set here is all there is.
+        "setting_sources": [],
+        # The SDK names a conversation after the folder it runs in, so it is the
+        # same folder on every machine.
+        "cwd": str(AGENT_DIR),
+        "env": sdk_environment(),
+        "stderr": _sdk_wrote,
+    }
+    if REASONING_EFFORT and REASONING_EFFORT != "default":
+        settings["effort"] = REASONING_EFFORT
+    return settings
+
+
+def run_skill(instructions, access, root, step):
+    """Run one skill kept in a repository, with the agent's model, and return its report.
+
+    It is a conversation of its own: see steprun.py.
+    """
+    import steprun
+
+    try:
+        return steprun.run(instructions, access, root, step, **model_settings())
+    except steprun.Unanswered as failure:
+        if failure.model_error == "authentication_failed":
+            forget_api_key()
+        result = failure.result
+        reason = "no_result" if result is None else result.terminal_reason or result.subtype
+        failed = ModelFailed(reason, failure.model_error, getattr(result, "api_error_status", None))
+        logger.error(json.dumps({"step": step.name, **failed.log}))
+        raise failed from None
+
+
+def _wire_steps():
+    """Give the workspace, where the project has one, what it needs to run steps.
+
+    A step runs after the reply that started it. While it runs the session is
+    reported as busy, so that it is not ended for being idle. When it ends, the
+    caller is told where there is one to tell.
+    """
+    workspace = next((part for part in EXTENSIONS if part.__name__ == "workspace"), None)
+    if workspace is None:
+        return
+    from common.workspace import steps
+
+    workspace.RUN_SKILL = run_skill
+    tasks = {}
+
+    def started(step):
+        tasks[step.id] = app.add_async_task(f"step-{step.name}")
+
+    def ended(step):
+        if step.id in tasks:
+            app.complete_async_task(tasks.pop(step.id))
+        if STEP_QUEUE_URL and step.reply_to:
+            import boto3
+
+            notice = dict(step.reply_to)
+            notice["stepId"] = step.id
+            boto3.client("sqs").send_message(QueueUrl=STEP_QUEUE_URL, MessageBody=json.dumps(notice))
+        logger.info(json.dumps({"step": step.name, "stepState": step.state,
+                                "stepSeconds": step.seconds()}))
+
+    steps.STEPS.on_start.append(started)
+    steps.STEPS.on_end.append(ended)
+
+
+_wire_steps()
+
+
 def build_options(turn, tools, extensions, hooks, store=None, conversation=None):
     """Return the SDK's options for one request.
 
@@ -220,7 +311,6 @@ def build_options(turn, tools, extensions, hooks, store=None, conversation=None)
     """
     skills = turn.skills
     options = ClaudeAgentOptions(
-        model=MODEL_ID,
         system_prompt=prompts.build_system_prompt(skills, extensions),
         tools=["Skill"] if skills else [],
         skills=[skill.qualified_name for skill in skills.values()],
@@ -229,21 +319,11 @@ def build_options(turn, tools, extensions, hooks, store=None, conversation=None)
                  for path in sorted({skill.path.parent.parent for skill in skills.values()})],
         mcp_servers=harness.servers(turn, tools),
         allowed_tools=harness.all_names(turn, tools),
-        permission_mode="dontAsk",
-        disallowed_tools=list(harness.NO_LOCAL_FILES),
-        # No settings file on the machine is read: what is set here is all there is.
-        setting_sources=[],
         hooks=hooks,
         max_turns=MAX_MODEL_CALLS,
-        # The SDK names a conversation after the folder it runs in, so it is the
-        # same folder on every machine.
-        cwd=str(AGENT_DIR),
-        env=sdk_environment(),
-        stderr=_sdk_wrote,
         session_store=store,
+        **model_settings(),
     )
-    if REASONING_EFFORT and REASONING_EFFORT != "default":
-        options.effort = REASONING_EFFORT
     if conversation:
         options.resume = conversation
     else:
@@ -328,13 +408,6 @@ async def _say(client, text, exchange):
     return (result.result or "").strip()
 
 
-def _context(hook, text):
-    """Return what a hook answers to put text before the model, or to put nothing."""
-    if not text:
-        return {}
-    return {"hookSpecificOutput": {"hookEventName": hook, "additionalContext": text}}
-
-
 async def _answer(state, store, payload, prompt, log, now):
     """Run one message through the agent. Return (kind, text, documents)."""
     speaker = clean_name(payload.get("speakerName"))
@@ -348,12 +421,16 @@ async def _answer(state, store, payload, prompt, log, now):
     if conversation_type != CHANNEL_THREAD:
         ends_text, ends_at = None, None
 
+    # A step's end is the system speaking, not a person: nobody joins the session for it.
+    from_system = payload.get("event") == STEP_FINISHED
+
     rec.begin_message(state, message_id)
     session = rec.load(state, loader.SKILLS)
     warn_end = False
     if session:
         session.next_turn()
-        session.add_person(speaker)
+        if not from_system:
+            session.add_person(speaker)
         left = (ends_at - now).total_seconds() if ends_at else None
         if (session.in_progress and left is not None and 0 < left < END_WARNING_SECONDS
                 and not session["endWarned"]):
@@ -366,6 +443,12 @@ async def _answer(state, store, payload, prompt, log, now):
 
     turn = Turn(state, speaker, loader.SKILLS, conversation_type, ends_text,
                 today=now.date().isoformat(), agent_name=prompts.AGENT_NAME)
+    # Where a later report of a step should be posted, kept only for the caller's
+    # use: the model is not told it.
+    reply_to = payload.get("replyTo")
+    turn.reply_to = reply_to if isinstance(reply_to, dict) else None
+    turn.session_id = log.get("sessionId")
+    turn.actor_id = payload.get("actorId") if isinstance(payload.get("actorId"), str) else None
 
     def person_texts():
         """What people have written: this message, and theirs earlier in the conversation."""
@@ -377,20 +460,28 @@ async def _answer(state, store, payload, prompt, log, now):
         extra.update(extension.tools())
     tools = session_tools.make_tools(turn, extra=extra)
 
-    told = None  # What the model was last told of the record, in this request.
+    told = []  # What the model was last told of the conversation, in this request.
+    one_telling_at_a_time = asyncio.Lock()
 
-    def context():
-        return prompts.turn_context(
+    def sections():
+        return prompts.turn_sections(
             rec.load(state, loader.SKILLS), rec.load_repositories(state), ends_text, warn_end,
             skills=loader.SKILLS, extensions=extensions)
 
-    async def with_the_message(hook_input, tool_use_id, hook_context):
-        """Give the model the record as it stands, with each message a person sends."""
+    async def news():
+        """Return what the model has not been told in this request of how things stand.
+
+        With the message it is everything: the record, and the guidance for the
+        stage. After a tool call it is what the call changed, which is mostly
+        the record alone. A part may ask git for its section, so this does not
+        hold up the conversation with the model.
+        """
         nonlocal told
-        if context() == told:
-            return {}  # The second asking of one message: see REPLY_REQUIRED_NUDGE.
-        told = context()
-        return _context("UserPromptSubmit", told)
+        async with one_telling_at_a_time:
+            standing = await asyncio.to_thread(sections)
+            new = [section for section in standing if section not in told]
+            told = standing
+        return "\n\n".join(new)
 
     async def before_a_tool(hook_input, tool_use_id, hook_context):
         """Refuse a call to a tool that is not on offer for the record as it stands."""
@@ -404,18 +495,11 @@ async def _answer(state, store, payload, prompt, log, now):
             "permissionDecisionReason": harness.NOT_ON_OFFER,
         }}
 
-    async def after_a_tool(hook_input, tool_use_id, hook_context):
-        """Give the model the record again when a tool changed what it was last told."""
-        nonlocal told
-        if context() == told:
-            return {}
-        told = context()
-        return _context("PostToolUse", told)
-
     hooks = {
-        "UserPromptSubmit": [HookMatcher(hooks=[with_the_message])],
+        "UserPromptSubmit": [HookMatcher(hooks=harness.telling_hooks("UserPromptSubmit", news))],
         "PreToolUse": [HookMatcher(matcher="^mcp__", hooks=[before_a_tool])],
-        "PostToolUse": [HookMatcher(matcher="^mcp__", hooks=[after_a_tool])],
+        "PostToolUse": [HookMatcher(
+            matcher="^mcp__", hooks=harness.telling_hooks("PostToolUse", news))],
     }
 
     conversation = state.get(KEY_CONVERSATION)
@@ -426,7 +510,9 @@ async def _answer(state, store, payload, prompt, log, now):
 
     exchange = Exchange()
     async with ClaudeSDKClient(options) as client:
-        text = await _say(client, prompts.user_message(prompt, speaker, quiet_allowed), exchange)
+        message = (prompts.system_message(prompt) if from_system
+                   else prompts.user_message(prompt, speaker, quiet_allowed))
+        text = await _say(client, message, exchange)
         if prompts.is_quiet(text) and not quiet_allowed:
             text = await _say(client, prompts.REPLY_REQUIRED_NUDGE, exchange)
             if prompts.is_quiet(text):
@@ -441,8 +527,10 @@ async def _answer(state, store, payload, prompt, log, now):
     current = rec.load(state, loader.SKILLS)
     if current:
         log["skill"], log["stage"] = current["skill"], current["stage"]
+    # A part that shares the turn's own count has it in there already.
     log["toolCalls"] = turn.tool_calls + sum(
-        getattr(extension, "tool_calls", 0) for extension in extensions)
+        getattr(extension, "tool_calls", 0) for extension in extensions
+        if getattr(extension, "turn", None) is not turn)
     log["documents"] = len(turn.documents)
     for extension in extensions:
         log.update(extension.log())
@@ -487,6 +575,8 @@ async def invoke(payload, context):
     payload = payload if isinstance(payload, dict) else {}
     prompt = payload.get("prompt")
     prompt = prompt.strip() if isinstance(prompt, str) else ""
+    if payload.get("event") == STEP_FINISHED:
+        prompt = STEP_FINISHED_TEXT
     actor_id = payload.get("actorId")
     actor_id = actor_id if isinstance(actor_id, str) and actor_id else DEFAULT_ACTOR_ID
 

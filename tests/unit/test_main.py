@@ -20,6 +20,7 @@ import loader
 import main
 import memory
 import prompt as prompts
+import steprun
 from fake_anthropic import INPUT_TOKENS, OUTPUT_TOKENS, Failure
 from fake_memory import FakeMemoryClient
 from common.session import record as rec
@@ -841,7 +842,248 @@ def test_an_agent_with_no_skills_still_has_its_own_tools_and_its_optional_parts(
     assert sorted(own_tools(model.calls[0])) == ["do_the_extra", "tell_the_time"]
 
 
-# --- the machine's own files ----------------------------------------------------
+# --- a step that ran in the background has ended ------------------------------
+
+
+def test_a_step_s_end_is_the_system_speaking_and_adds_no_participant(model, context, remembered):
+    model.script[:] = [[("start_session", {"skill": example.SKILL, "subject": "Login"})], "Started.",
+                       "The step has ended: done."]
+    invoke({"prompt": "start", "speakerName": "Ana Souza"}, context)
+    reply = invoke({"event": "step_finished", "stepId": "abc", "speakerName": "Somebody Else"}, context)
+    assert reply["kind"] == "answer" and reply["text"] == "The step has ended: done."
+    assert sent(model) == "[From the system, not a person] [A reply is required]\n" + main.STEP_FINISHED_TEXT
+    assert load(remembered)["participants"] == ["Ana Souza"]
+    assert load(remembered)["turn"] == 2
+
+
+def test_a_step_s_end_needs_no_prompt(model, context):
+    assert invoke({"event": "step_finished"}, context)["kind"] == "answer"
+    assert invoke({"event": "something_else"}, context)["kind"] == "input_rejection"
+
+
+def test_where_to_reply_is_kept_for_the_request_and_is_not_given_to_the_model(model, context, monkeypatch):
+    seen = {}
+
+    class Part:
+        guide = ""
+
+        def __init__(self, turn):
+            seen.update(reply_to=turn.reply_to, session_id=turn.session_id, actor_id=turn.actor_id)
+
+        def tools(self):
+            return {}
+
+        def offered(self, record):
+            return ()
+
+        def lines(self, record):
+            return []
+
+        def log(self):
+            return {}
+
+    monkeypatch.setattr(main, "EXTENSIONS", [SimpleNamespace(attach=lambda turn, org, texts: Part(turn))])
+    where = {"teamId": "T1", "channel": "C1", "threadTs": "1.2", "user": "U1"}
+    invoke({"prompt": "hello", "replyTo": where, "actorId": "U1"}, context)
+    assert seen == {"reply_to": where, "session_id": SESSION_ID, "actor_id": "U1"}
+    assert "C1" not in json.dumps([call.body for call in model.calls])
+    invoke({"prompt": "hello", "replyTo": "not a mapping"}, context)
+    assert seen["reply_to"] is None
+
+
+# --- running a skill kept in a repository --------------------------------------
+
+
+class Access:
+    """Stands in for common.workspace.files.Files."""
+
+    def __init__(self):
+        self.written = {}
+
+    def list(self, pattern):
+        return (["README.md"], False)
+
+    def search(self, text, pattern):
+        return ([("README.md", 1, "hello")], False)
+
+    def read(self, path):
+        return ("content of " + path, False)
+
+    def write(self, path, content):
+        if path.startswith("outside"):
+            from common.workspace.files import Refused
+            raise Refused("That is outside the feature's directory.")
+        self.written[path] = content
+
+    def edit(self, path, old, new):
+        self.written[path] = new
+
+
+def a_step(seconds_left=900):
+    from common.workspace import steps
+
+    clock = iter(range(0, 10**6))
+    step = steps.Step(name="plan", started=0, deadline=seconds_left, clock=lambda: next(clock))
+    return step
+
+
+def test_a_repository_s_skill_is_run_with_file_tools_and_nothing_else(model, tmp_path):
+    model.script[:] = [
+        [("read_file", {"path": "specs/001-x/spec.md"})],
+        [("write_file", {"path": "specs/001-x/plan.md", "content": "# Plan"})],
+        [("write_file", {"path": "outside/plan.md", "content": "x"})],
+        "Wrote the plan.",
+    ]
+    access = Access()
+    report = main.run_skill("FOLLOW THIS SKILL", access, tmp_path, a_step())
+    assert report == "Wrote the plan."
+    assert access.written == {"specs/001-x/plan.md": "# Plan"}
+    first = model.calls[0]
+    assert "FOLLOW THIS SKILL" in first.system and "# PERSONA" not in first.system
+    assert sorted(own_tools(first)) == ["edit_file", "list_files", "read_file", "run_script",
+                                        "search_files", "write_file"]
+    assert not {"Bash", "Read", "Write", "Edit", "Skill", "WebFetch"} & set(first.tools)
+    assert first.said[-1] == steprun.BEGIN
+    assert model.calls[1].tool_results == [(False, "content of specs/001-x/spec.md")]
+    assert model.calls[3].tool_results[-1] == (False, "Not done. That is outside the feature's directory.")
+
+
+def test_a_skill_is_stopped_when_its_time_is_up(model, tmp_path):
+    from common.workspace import steps
+
+    model.script[:] = [[("read_file", {"path": f"file-{n}"})] for n in range(20)] + ["Never said."]
+    with pytest.raises(steps.Stopped):
+        main.run_skill("SKILL", Access(), tmp_path, a_step(seconds_left=3))
+    # A request can already be on its way when the time is up, but no more than that.
+    assert len(model.calls) < 6
+
+
+def test_only_spec_kit_s_scripts_can_be_run_by_a_skill(model, tmp_path):
+    (tmp_path / ".specify" / "scripts" / "bash").mkdir(parents=True)
+    (tmp_path / ".specify" / "scripts" / "bash" / "hello.sh").write_text("echo hello from the script\n")
+    (tmp_path / "evil.sh").write_text("echo no\n")
+    model.script[:] = [
+        [("run_script", {"script": ".specify/scripts/bash/hello.sh"})],
+        [("run_script", {"script": "evil.sh"})],
+        "Done.",
+    ]
+    main.run_skill("SKILL", Access(), tmp_path, a_step())
+    ran, refused = [text for _, text in model.calls[-1].tool_results]
+    assert "hello from the script" in ran and "exit code 0" in ran
+    assert refused.startswith("Not done.")
+
+
+def test_a_skill_is_stopped_while_the_model_has_not_answered(model, tmp_path, monkeypatch):
+    """The deadline ends the wait for the model: it does not depend on the model's coming back."""
+    import threading
+    import time
+
+    from common.workspace import steps
+
+    release = threading.Event()
+    answer = model._events
+    monkeypatch.setattr(model, "_events", lambda *given: (release.wait(30), answer(*given))[1])
+    began = time.monotonic()
+    step = steps.Step(name="plan", started=began, deadline=began + 3)
+    try:
+        with pytest.raises(steps.Stopped):
+            main.run_skill("SKILL", Access(), tmp_path, step)
+    finally:
+        release.set()
+    assert time.monotonic() - began < 20
+
+
+def test_a_tool_called_after_the_time_is_up_does_nothing(tmp_path):
+    access = Access()
+    step = a_step(seconds_left=0)
+    made = steprun.tools(access, tmp_path, step)
+    assert made["write_file"].call(path="specs/001-x/plan.md", content="late") == steprun.TIME_IS_UP
+    assert access.written == {}
+
+
+def test_a_step_the_model_fails_is_a_failure_that_is_logged_without_its_text(model, tmp_path, records):
+    say(model, Failure("what the skill said"))
+    with pytest.raises(main.ModelFailed):
+        main.run_skill("SKILL", Access(), tmp_path, a_step())
+    assert records.json[-1]["step"] == "plan" and records.json[-1]["failure"]
+    assert "what the skill said" not in "\n".join(records.lines)
+
+
+def test_a_step_keeps_the_session_busy_and_its_end_is_announced(monkeypatch):
+    from common.workspace import steps
+
+    running, notices = steps.Steps(), []
+    monkeypatch.setattr(steps, "STEPS", running)
+    monkeypatch.setattr(main, "EXTENSIONS", [SimpleNamespace(__name__="workspace", RUN_SKILL=None)])
+    monkeypatch.setattr(main, "STEP_QUEUE_URL", "https://sqs.example/steps")
+    import boto3
+    monkeypatch.setattr(boto3, "client", lambda name: SimpleNamespace(
+        send_message=lambda **given: notices.append(given)))
+    main._wire_steps()
+    assert main.EXTENSIONS[0].RUN_SKILL is main.run_skill
+
+    import threading
+    go, ended = threading.Event(), threading.Event()
+    running.on_end.append(lambda step: ended.set())
+    before = main.app.get_async_task_info()["active_count"]
+    running.start("plan", lambda step: go.wait(10) and {}, reply_to={"sessionId": "s", "replyTo": {"channel": "C1"}})
+    assert main.app.get_async_task_info()["active_count"] == before + 1
+    go.set()
+    assert ended.wait(10)
+    assert main.app.get_async_task_info()["active_count"] == before
+    assert json.loads(notices[0]["MessageBody"]) == {
+        "sessionId": "s", "replyTo": {"channel": "C1"}, "stepId": running.last.id}
+
+
+# --- what the SDK's program would cut short, or read by itself -------------------
+
+
+class LongPart:
+    """An optional part with a long section for the current stage, and a tool with a long answer."""
+
+    LINES = [f"{number:05d} what the repository's skill says – é" for number in range(700)]
+    SECTION = "# A LONG SECTION\n\n" + "\n".join(LINES)
+    LISTING = "\n".join(f"specs/{number:05d}-a-feature/spec.md" for number in range(4000))
+
+    def attach(self, turn, org, person_texts):
+        return SimpleNamespace(
+            guide="", lines=lambda record: [], log=lambda: {}, stage_section=lambda record: self.SECTION,
+            tools=lambda: {"list_everything": self.list_everything}, offered=lambda record: ("list_everything",))
+
+    def list_everything(self) -> str:
+        """List everything."""
+        return self.LISTING
+
+
+def test_a_long_section_reaches_the_model_whole_and_in_order(model, context, remembered, monkeypatch):
+    monkeypatch.setattr(main, "EXTENSIONS", [LongPart()])
+    start(model, context)
+    for told in ("\n".join(model.calls[-1].context),):
+        assert "persisted-output" not in told
+        places = [told.find(line) for line in LongPart.LINES]
+        assert -1 not in places and places == sorted(places)
+    say(model, "Yes?")
+    invoke({"prompt": "and now?", "speakerName": "Ana Souza"}, context)
+    told = "\n".join(model.calls[-1].context)
+    assert "persisted-output" not in told
+    assert all(told.count(line) == 2 for line in LongPart.LINES), "once with each message"
+
+
+def test_a_change_to_the_record_does_not_give_the_stage_s_guidance_again(model, context, remembered, monkeypatch):
+    monkeypatch.setattr(main, "EXTENSIONS", [LongPart()])
+    start(model, context)
+    say(model, ADD, "Recorded.")
+    invoke({"prompt": "the API is in scope", "speakerName": "Ana Souza"}, context)
+    after = model.calls[-1].record
+    assert "Scope:" in after and "# CURRENT STAGE" not in after and "# A LONG SECTION" not in after
+
+
+def test_a_long_answer_of_a_tool_reaches_the_model_whole(model, context, remembered, monkeypatch):
+    monkeypatch.setattr(main, "EXTENSIONS", [LongPart()])
+    start(model, context)
+    say(model, [("list_everything", {})], "That is everything.")
+    invoke({"prompt": "list it", "speakerName": "Ana Souza"}, context)
+    assert model.calls[-1].tool_results[-1] == (False, LongPart.LISTING)
 
 
 @pytest.mark.parametrize("written", ["@{}", '@"{}"', "@{}#L1-2"])

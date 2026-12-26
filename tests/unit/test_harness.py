@@ -141,3 +141,73 @@ def test_an_agent_with_no_skills_has_one_server_and_no_session_to_start(state):
     static = tools.make_tools(turn, extra={name: (lambda repository: "") for name in tools.READING_TOOLS})
     assert set(static) == set(tools.READING_TOOLS) == offered(turn, static, None)
     assert set(harness.servers(turn, static)) == {harness.SERVER}
+
+
+# --- what is put before the model, in pieces -----------------------------------------
+
+
+def told(telling, *calls):
+    """Return what the hooks of each call answered with, in the order they answered."""
+    hooks = harness.telling_hooks("PostToolUse", telling)
+
+    async def one(call, answers):
+        async def ask(hook):
+            answer = await hook({}, call, None)
+            if answer:
+                answers.append(answer["hookSpecificOutput"]["additionalContext"])
+        await asyncio.gather(*(ask(hook) for hook in reversed(hooks)))
+
+    async def go():
+        given = [[] for _ in calls]
+        await asyncio.gather(*(one(call, answers) for call, answers in zip(calls, given)))
+        return given
+    return asyncio.run(go())
+
+
+def test_a_text_is_cut_between_lines_and_nothing_of_it_is_lost():
+    text = "\n".join(f"line {number}" for number in range(5000))
+    found = harness.pieces(text)
+    assert "".join(found) == text and len(found) > 1
+    assert all(len(piece) <= harness.PIECE_CHARS and piece.endswith("\n") for piece in found[:-1])
+    assert harness.pieces("") == [] and harness.pieces("short") == ["short"]
+    assert "".join(harness.pieces("x" * 20_000)) == "x" * 20_000
+
+
+def test_a_text_too_long_for_every_piece_says_it_was_cut():
+    found = harness.pieces("x" * harness.PIECE_CHARS * (harness.PIECES + 3))
+    assert len(found) == harness.PIECES and found[-1].endswith(harness.CUT)
+    assert all(len(piece) <= harness.PIECE_CHARS for piece in found)
+
+
+def test_the_pieces_are_given_in_order_and_asked_for_once():
+    asked = []
+
+    async def telling():
+        asked.append(1)
+        return "\n".join(f"line {number}" for number in range(3000))
+
+    (answers,) = told(telling, "call-1")
+    assert len(asked) == 1 and len(answers) > 1
+    assert [answer.split("\n")[0] for answer in answers] == [
+        f"[Part {number + 1} of {len(answers)}]" for number in range(len(answers))]
+
+
+def test_a_short_text_is_given_as_it_is_and_nothing_is_nothing():
+    async def short():
+        return "the record"
+
+    async def nothing():
+        return ""
+
+    assert told(short, "call-1") == [["the record"]] and told(nothing, "call-1") == [[]]
+
+
+def test_calls_that_overlap_are_each_told_their_own():
+    texts = iter(["first", "second"])
+
+    async def telling():
+        text = next(texts)
+        await asyncio.sleep(0.01)
+        return text
+
+    assert told(telling, "call-1", "call-2") == [["first"], ["second"]]
