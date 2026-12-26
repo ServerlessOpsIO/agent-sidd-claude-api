@@ -1,6 +1,6 @@
 # GitHub
 
-SiDD-Claude-API works with repositories of the `ServerlessOpsIO` GitHub organisation in two ways.
+SiDD-Claude-API works with repositories of the `ServerlessOpsIO` GitHub organisation in three ways.
 
 - **Reading.** Once a person names a public repository, the agent may read its files to
   check what it is told. No credential, and nothing to set up.
@@ -8,8 +8,14 @@ SiDD-Claude-API works with repositories of the `ServerlessOpsIO` GitHub organisa
   adds the session's document to a repository. It acts as a GitHub App of its own, and is
   **off until that app is set up**.
 
-Both are optional parts of the agent. `src/agent/main.py` looks for the modules
-`repositories` and `publishing` when the agent starts and, finding them, attaches them to
+- **Working in one.** In a spec-driven development session the agent clones a repository
+  its app is installed on, public or private, runs the repository's Spec Kit skills there,
+  pushes branches, opens an issue and pull requests, and comments on the issue. It uses the
+  same GitHub App as publishing, with one more permission. This is described in
+  [Spec-driven development sessions](12-sdd-sessions.md).
+
+All three are optional parts of the agent. `src/agent/main.py` looks for the modules
+`repositories`, `publishing` and `workspace` when the agent starts and, finding them, attaches them to
 every request. The session engine in `src/common/common/session/` knows nothing of GitHub.
 All of the agent's GitHub code is in `src/common/common/github/`.
 
@@ -175,6 +181,7 @@ In the organisation's settings, under **Developer settings**, **GitHub Apps**, c
 | Webhook | **Not active.** SiDD-Claude-API receives nothing from GitHub. |
 | Repository permissions: **Contents** | Read and write |
 | Repository permissions: **Pull requests** | Read and write |
+| Repository permissions: **Issues** | Read and write. For spec-driven development sessions, which open an issue for each feature. An app without it still works in repositories and opens pull requests, and the agent says it may not open issues. |
 | Repository permissions: **Metadata** | Read-only (GitHub selects it) |
 | Every other permission | No access |
 | Where can this app be installed? | Only on this account |

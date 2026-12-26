@@ -17,9 +17,10 @@ They reach the model by three routes:
   lists the skills and hands one over when the model takes it up with the
   Skill tool. Nothing here builds that.
 - The **context** is what changes: the session record and the guidance for the
-  current stage. It is given with every message a person sends, and again after
-  a tool call that changes it, so it always matches the record. It is added to
-  the conversation and never rewritten, so what came before stays cached.
+  current stage. It is given with every message a person sends, and what a tool
+  call changes of it is given again after the call, so it always matches the
+  record. It is added to the conversation and never rewritten, so what came
+  before stays cached.
 
 An agent may have no skills. It is then told its persona and nothing of
 sessions.
@@ -82,10 +83,18 @@ def build_system_prompt(skills=None, extensions=()):
 
 def turn_context(record, repositories=None, thread_ends_at=None, warn_end=False, skills=None,
                  extensions=()):
-    """Return what the model is told of the conversation as it stands, or "" for nothing.
+    """Return what the model is told of the conversation as it stands, as one text, or "" for nothing."""
+    return "\n\n".join(turn_sections(record, repositories, thread_ends_at, warn_end, skills, extensions))
+
+
+def turn_sections(record, repositories=None, thread_ends_at=None, warn_end=False, skills=None,
+                  extensions=()):
+    """Return what the model is told of the conversation as it stands, as a list of sections.
 
     A pure function of its arguments, so that it can be called whenever the
     record may have changed, and compared with what the model was last told.
+    The sections are apart because the record changes far more often than the
+    guidance for a stage, which need not be told again each time.
 
     With skills it is the session record and, in a session, where the skill's
     instructions come from and the guidance for the current stage. Without, it
@@ -96,7 +105,7 @@ def turn_context(record, repositories=None, thread_ends_at=None, warn_end=False,
     if not skills:
         about = [line for line in summarise(None, repositories, thread_ends_at).splitlines()
                  if line != NO_SESSION]
-        return "# THIS CONVERSATION\n\n" + "\n".join(about) if about else ""
+        return ["# THIS CONVERSATION\n\n" + "\n".join(about)] if about else []
     told = [summarise(record, repositories, thread_ends_at, warn_end)]
     told += [line for extension in extensions for line in extension.lines(record)]
     skill = skills.get(record["skill"]) if record else None
@@ -108,13 +117,26 @@ def turn_context(record, repositories=None, thread_ends_at=None, warn_end=False,
     parts = ["# SESSION RECORD\n\n" + "\n".join(told)]
     if skill and record["stage"] in skill.stages:
         parts.append(f"# CURRENT STAGE: {record['stage']}\n\n{skill.reference(record['stage'])}")
-    return "\n\n".join(parts)
+        # An optional part may add a section for the stage, after the skill's
+        # own guidance for it: the workspace adds the repository's own skill
+        # for a stage that follows one. Nothing else is ever placed here.
+        for extension in extensions:
+            section = getattr(extension, "stage_section", None)
+            added = section(record) if section else None
+            if added:
+                parts.append(added)
+    return parts
 
 
 def user_message(prompt, speaker_name, quiet_allowed):
     """Return the message as the model is given it: who wrote it, and whether a reply is needed."""
     marker = MAY_STAY_QUIET if quiet_allowed else REPLY_REQUIRED
     return f"[From: {speaker_name}] {marker}\n{prompt}"
+
+
+def system_message(text):
+    """Return a message that comes from the system and not from a person, as the model is given it."""
+    return f"[From the system, not a person] {REPLY_REQUIRED}\n{text}"
 
 
 def is_quiet(text):
