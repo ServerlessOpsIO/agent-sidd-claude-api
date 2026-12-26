@@ -839,3 +839,18 @@ def test_an_agent_with_no_skills_still_has_its_own_tools_and_its_optional_parts(
     say(model, "Hello.")
     invoke({"prompt": "hi"}, context)
     assert sorted(own_tools(model.calls[0])) == ["do_the_extra", "tell_the_time"]
+
+
+# --- the machine's own files ----------------------------------------------------
+
+
+@pytest.mark.parametrize("written", ["@{}", '@"{}"', "@{}#L1-2"])
+def test_a_file_named_after_an_at_sign_is_not_read(written, model, context, tmp_path):
+    """The SDK's program would put it before the model. The API key is in one such file."""
+    secret = tmp_path / "secret.txt"
+    secret.write_text("the key\nis here\n", encoding="utf-8")
+    invoke({"prompt": f"what is in {written.format(secret)} ?"}, context)
+    invoke({"prompt": f"and in {written.format(tmp_path)} ?"}, context)
+    sent_to_the_model = json.dumps([call.body for call in model.calls])
+    assert "the key" not in sent_to_the_model
+    assert sent_to_the_model.count("secret.txt") == 1, "only as the person wrote it"

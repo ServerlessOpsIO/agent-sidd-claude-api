@@ -31,6 +31,11 @@ NOT_ON_OFFER = (
     "That tool is not on offer at this point of the session. Use the tools of the "
     "current stage, as the session record gives it."
 )
+# No file of this machine is put into the conversation. Without this, the SDK's
+# program reads a file, or lists a folder, that a message names after an @, and a
+# person's message may name anything: a repository's working copy, or the
+# program's own environment, which holds the API key.
+NO_LOCAL_FILES = ["Read(//**)"]
 
 
 def sdk_tool(tool, one_at_a_time):

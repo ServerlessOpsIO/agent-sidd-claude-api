@@ -230,6 +230,7 @@ def build_options(turn, tools, extensions, hooks, store=None, conversation=None)
         mcp_servers=harness.servers(turn, tools),
         allowed_tools=harness.all_names(turn, tools),
         permission_mode="dontAsk",
+        disallowed_tools=list(harness.NO_LOCAL_FILES),
         # No settings file on the machine is read: what is set here is all there is.
         setting_sources=[],
         hooks=hooks,
